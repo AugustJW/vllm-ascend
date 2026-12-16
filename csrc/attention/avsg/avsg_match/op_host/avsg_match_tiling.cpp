@@ -320,7 +320,38 @@ ge::graphStatus AvsgMatchTiling::DoOpTiling()
     const int64_t scratch = tilingData_.get_residentCols() ? ResidentScratchBytes() : 0;
     OPS_ERR_IF(topkUb + statusUb + seqUb + scratch >= ubSize_,
         OPS_LOG_E(context_->GetNodeName(), "StageOne UB is insufficient."), return ge::GRAPH_FAILED);
-    context_->SetBlockDim(bsCoreNum);
+
+    // Query-parallel refresh: when a batch runs multiple queries and idle
+    // cores exist, the per-seq bitmap loop in RefreshMatchStatus is split
+    // across a core group. Each member stages its per-seq bitmap and reuse
+    // count in the user workspace; the group leader ORs the bitmaps and
+    // renews the union slots in place. Every group member must reach the
+    // SyncAll barriers once per processed batch, so the split stays enabled
+    // for the whole batch loop once chosen.
+    // Staging layout per core: [0] = hit count, [1..7] = pad, [8..) = bitmap
+    // (the bitmap needs a 32B-aligned start inside the block).
+    constexpr int64_t kBitmapWordBits = 32;
+    const int64_t bitmapBytes = CeilAlign(
+        (stateSize_ + kBitmapWordBits - 1) / kBitmapWordBits * 4 + 8 * static_cast<int64_t>(sizeof(int32_t)),
+        ubBlockSize_);
+    int64_t seqSplitCoreNum = 1;
+    // Resident batches keep the serial refresh: their probe paths handle
+    // negative resident codes that the wave's parallel probes do not yet
+    // replicate.
+    if (tilingData_.get_residentCols() == 0 && bsCoreNum * 2 <= coreNum_) {
+        const int64_t maxSplit = coreNum_ / bsCoreNum;
+        const int64_t maxSeq = t_ - batchSize_ + 1;
+        seqSplitCoreNum = maxSplit < maxSeq ? maxSplit : maxSeq;
+        seqSplitCoreNum = seqSplitCoreNum < 1 ? 1 : seqSplitCoreNum;
+    }
+
+    if (seqSplitCoreNum > 1 &&
+        (topkUb + statusUb + seqUb + scratch + seqSplitCoreNum * bitmapBytes >= ubSize_)) {
+        seqSplitCoreNum = 1; // Per-core bitmap staging must stay inside UB.
+    }
+    tilingData_.set_seqSplitCoreNum(seqSplitCoreNum);
+    tilingData_.set_seqSplitBitmapStride(seqSplitCoreNum > 1 ? bitmapBytes : 0);
+    context_->SetBlockDim(bsCoreNum * seqSplitCoreNum);
     tilingKey_ = 0;
     return ge::GRAPH_SUCCESS;
 }
@@ -336,9 +367,17 @@ ge::graphStatus AvsgMatchTiling::PostTiling()
     size_t* workspaces = context_->GetWorkspaceSizes(1);
     OPS_ERR_IF(workspaces == nullptr,
         OPS_LOG_E(context_->GetNodeName(), "get workspaces nullptr."), return ge::GRAPH_FAILED);
-    auto ascendcPlatform = platform_ascendc:: PlatformAscendC(context_->GetPlatformInfo());
-    uint32_t sysWorkspaceSize = ascendcPlatform.GetLibApiWorkSpaceSize();
-    workspaces[0] = sysWorkspaceSize;
+    // The kernel's GetUserWorkspace selects the user region at a fixed
+    // system-reservation boundary; declare the workspace the same way the
+    // other GetUserWorkspace users in this tree do so the boundary and the
+    // allocation agree.
+    constexpr uint64_t kSysWorkspaceSize = 16ULL * 1024 * 1024;
+    workspaces[0] = kSysWorkspaceSize;
+    if (tilingData_.get_seqSplitCoreNum() > 1) {
+        // One per-core staging region: the reuse count followed by the bitmap.
+        workspaces[0] += static_cast<size_t>(context_->GetBlockDim()) *
+            static_cast<size_t>(tilingData_.get_seqSplitBitmapStride());
+    }
     OPS_ERR_IF(context_->GetRawTilingData() == nullptr,
         OPS_LOG_E(context_->GetNodeName(), "get tiling data nullptr."), return ge::GRAPH_FAILED);
     tilingData_.SaveToBuffer(context_->GetRawTilingData()->GetData(), context_->GetRawTilingData()->GetCapacity());
