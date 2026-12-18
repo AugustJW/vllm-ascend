@@ -876,8 +876,11 @@ private:
                     unionBits.template ReinterpretCast<uint16_t>(),
                     strip[c * strideInts + 8].template ReinterpretCast<uint16_t>(),
                     wordCount * 2);
+                // unionBits is read and written in place each round; without
+                // this barrier a later round can read words that an earlier
+                // round has not finished writing.
+                AscendC::PipeBarrier<PIPE_V>();
             }
-            AscendC::PipeBarrier<PIPE_V>();
             if (hasHits) {
                 RefreshRecord(unionBits, statusLocal, wave, lanes);
             }
